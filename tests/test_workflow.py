@@ -177,6 +177,15 @@ def test_change_becomes_a_draft():
     assert sent[2] == b"published 12\n" and code == 0
 
 
+def test_waiting_command_uses_one_comment_and_one_reaction():
+    waiting = line(phase="start", body="waiting")
+    calls, _, code = talk([waiting, START, change(), FINISH, b"review-ready\n"])
+    assert [call[:2] for call in calls if "/comments" in call[1]] == [
+        ("POST", "/issues/5/comments"), ("POST", "/issues/comments/9/reactions"),
+        ("PATCH", "/issues/comments/5"), ("PATCH", "/issues/comments/5")]
+    assert code == 0
+
+
 def test_existing_pull_request_is_not_forced():
     calls, sent, _ = talk([START, change(pull=3), FINISH, b"review-ready\n"])
     assert calls[4][:2] == ("PATCH", "/git/refs/heads/codex/issue-5") and calls[4][2]["force"] is False

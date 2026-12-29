@@ -32,7 +32,8 @@ jobs:
       issues: write
       pull-requests: write
     runs-on: [issue-actions]
-    timeout-minutes: 22
+    # A command waits while the agent still works on another one.
+    timeout-minutes: 70
     steps:
       - name: Verify the local endpoint or submit the owner event
         shell: bash
@@ -144,12 +145,12 @@ jobs:
                   conn.close()
 
           with socket.socket(socket.AF_UNIX) as client:
-              client.settimeout(1200)
+              client.settimeout(3900)
               client.connect("/opt/gh-issue-actions/request.sock")
               client.sendall(b"status-v3 " + json.dumps(request).encode() + b"\n")
               stream = client.makefile("rb")
               previous = None
-              for _ in range(4):
+              for _ in range(5):
                   response = stream.readline(2000000).decode().strip()
                   if response in {"preflight-ok", "review-ready", "ignored", "blocked"}:
                       break
