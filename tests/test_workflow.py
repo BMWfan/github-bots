@@ -1,0 +1,194 @@
+"""Only the owner can start an agent, and only its own branches are written."""
+
+import contextlib
+import http.client
+import io
+import json
+import os
+import re
+import socket
+from pathlib import Path
+
+import pytest
+import yaml
+
+JOB = yaml.load(
+    (Path(__file__).parents[1] / ".github/workflows/issue-commands.yml").read_text(), Loader=yaml.BaseLoader
+)["jobs"]["command"]
+SCRIPT = JOB["steps"][0]["run"].split("<<'PY'\n")[1].split("\nPY")[0]
+OWNER, BOT = 5577540, 41898282
+
+
+def evaluate(expression, github, agents="codex claude"):
+    """Evaluate the small subset of GitHub expressions these workflows use."""
+
+    def lookup(match):
+        value = github
+        for key in match[0].split(".")[1:]:
+            value = value.get(key) if isinstance(value, dict) else None
+        return repr(value)
+
+    parts = re.split(r"('[^']*')", " ".join(expression.split()))
+    for index in range(0, len(parts), 2):
+        text = re.sub(r"\bgithub(?:\.\w+)+", lookup, parts[index])
+        text = text.replace("inputs.agents", repr(agents))
+        text = text.replace("&&", " and ").replace("||", " or ")
+        parts[index] = re.sub(r"!(?!=)", " not ", text)
+    functions = {
+        "startsWith": lambda text, prefix: (text or "").lower().startswith(prefix.lower()),
+        "contains": lambda text, part: part.lower() in (text or "").lower(),
+    }
+    return eval("".join(parts).strip(), {"__builtins__": {}}, functions)
+
+
+def event(text, kind="issue_comment", author=OWNER, pull=False, commenter=OWNER, **changes):
+    issue = {"title": "Title", "body": text if kind == "issues" else "Body", "user": {"id": author}}
+    if pull:
+        issue["pull_request"] = {"url": "x"}
+    github = {
+        "repository_owner_id": str(OWNER), "actor_id": str(OWNER), "triggering_actor": "BMWfan",
+        "run_attempt": "1", "event_name": kind, "event": {"issue": issue},
+    }
+    if kind == "issue_comment":
+        github["event"]["comment"] = {"body": text, "user": {"id": commenter}}
+    return github | changes
+
+
+@pytest.mark.parametrize("text", ["/codex x", "@codex x", "/claude x", "@claude x", "/codex"])
+@pytest.mark.parametrize("kind", ["issue_comment", "issues"])
+def test_owner_commands_start(text, kind):
+    assert evaluate(JOB["if"], event(text, kind))
+
+
+@pytest.mark.parametrize("author", [OWNER, BOT])
+def test_pull_request_comments_start(author):
+    assert evaluate(JOB["if"], event("/codex x", author=author, pull=True))
+
+
+@pytest.mark.parametrize(
+    "github",
+    [
+        event("please run /codex"),
+        event("/codex x", commenter=1),
+        event("/codex x", author=1),
+        event("/codex x", author=1, pull=True),
+        event("/codex x", author=BOT),
+        event("/codex x", actor_id="1"),
+        event("/codex x", triggering_actor="someone"),
+        event("/codex x", repository_owner_id="1"),
+        event("/codex x", run_attempt="2"),
+    ],
+)
+def test_everything_else_is_ignored(github):
+    assert not evaluate(JOB["if"], github)
+
+
+def test_comments_from_apps_are_ignored():
+    github = event("/codex x")
+    github["event"]["comment"]["performed_via_github_app"] = {"slug": "x"}
+    assert not evaluate(JOB["if"], github)
+
+
+def test_repository_can_offer_one_agent():
+    assert evaluate(JOB["if"], event("/codex x"), "codex")
+    assert not evaluate(JOB["if"], event("/claude x"), "codex")
+
+
+def line(**value):
+    return json.dumps(value).encode() + b"\n"
+
+
+def change(**value):
+    return line(**({
+        "phase": "publish", "pull": 0, "branch": "codex/issue-5", "base": "main", "sha": "s", "tree": "t",
+        "changes": [{"path": "a.py", "sha": None}], "title": "fix: a", "body": "B",
+    } | value))
+
+
+START, FINISH = line(phase="start", body="s"), line(phase="finish", body="f" * 13000)
+
+
+def talk(lines, fail=()):
+    """Run the script against a synthetic service and GitHub API."""
+    calls, sent = [], []
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == "api.github.com"
+
+        def request(self, method, url, body, headers):
+            self.url = url
+            calls.append((method, url.removeprefix("/repos/o/r"), json.loads(body)))
+
+        def getresponse(self):
+            status = 403 if any(self.url.endswith(item) for item in fail) else 201
+            data = json.dumps({"id": 5, "number": 12, "sha": "n" * 40, "user": {"login": "github-actions[bot]"}})
+            return type("Response", (), {"status": status, "read": lambda self, *args: data.encode()})()
+
+        def close(self):
+            pass
+
+    class Service:
+        def __init__(self, family):
+            self.lines = list(lines)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def settimeout(self, value):
+            pass
+
+        def connect(self, address):
+            pass
+
+        def sendall(self, data):
+            sent.append(data)
+
+        def makefile(self, mode):
+            return type("Stream", (), {"readline": lambda _, size: self.lines.pop(0)})()
+
+    code = 0
+    with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
+        patch.setattr(http.client, "HTTPSConnection", Connection)
+        patch.setattr(socket, "socket", Service)
+        patch.setattr(os, "environ", dict(
+            GITHUB_REPOSITORY_ID="1", GITHUB_RUN_ID="2", ISSUE_NUMBER="5", REQUEST_ID="9",
+            GITHUB_REPOSITORY="o/r", GITHUB_EVENT_NAME="issue_comment", STATUS_TOKEN="synthetic"))
+        try:
+            exec(compile(SCRIPT, "issue-commands", "exec"), {})
+        except SystemExit:
+            code = 1
+    return calls, sent, code
+
+
+def test_answer_and_reaction():
+    calls, _, code = talk([START, FINISH, b"review-ready\n"])
+    assert [call[:2] for call in calls] == [
+        ("POST", "/issues/5/comments"), ("POST", "/issues/comments/9/reactions"), ("PATCH", "/issues/comments/5")]
+    assert code == 0
+
+
+def test_change_becomes_a_draft():
+    calls, sent, code = talk([START, change(), FINISH, b"review-ready\n"])
+    assert calls[5][:2] == ("POST", "/pulls") and calls[5][2]["draft"] is True
+    assert sent[2] == b"published 12\n" and code == 0
+
+
+def test_existing_pull_request_is_not_forced():
+    calls, sent, _ = talk([START, change(pull=3), FINISH, b"review-ready\n"])
+    assert calls[4][:2] == ("PATCH", "/git/refs/heads/codex/issue-5") and calls[4][2]["force"] is False
+    assert sent[2] == b"published 3\n"
+
+
+def test_branch_remains_when_github_refuses_the_pull_request():
+    assert talk([START, change(), FINISH, b"review-ready\n"], ["/pulls"])[1][2] == b"branch\n"
+
+
+@pytest.mark.parametrize("branch", ["main", "feature/x", "codex/issue-x", "codex/issue-5/../../main"])
+def test_other_branches_are_never_written(branch):
+    calls, sent, code = talk([START, change(branch=branch), FINISH, b"blocked\n"])
+    assert sent[2] == b"failed\n" and code == 1
+    assert not any("/git/" in call[1] for call in calls)
