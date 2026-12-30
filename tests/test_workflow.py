@@ -201,3 +201,51 @@ def test_other_branches_are_never_written(branch):
     calls, sent, code = talk([START, change(branch=branch), FINISH, b"blocked\n"])
     assert sent[2] == b"failed\n" and code == 1
     assert not any("/git/" in call[1] for call in calls)
+
+
+def connector_event(text, **changes):
+    github = event(text, **changes)
+    github["event"]["action"] = "created"
+    github["event"]["comment"]["performed_via_github_app"] = {
+        "id": 1144995, "slug": "chatgpt-codex-connector",
+    }
+    return github
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+@pytest.mark.parametrize("repository", ["owner/one", "owner/two"])
+def test_connector_slash_commands(agent, repository):
+    for suffix in ("", " inspect"):
+        github = connector_event("/" + agent + suffix, repository=repository)
+        assert evaluate(JOB["if"], github, agent)
+        assert not evaluate(JOB["if"], github, "claude" if agent == "codex" else "codex")
+    assert evaluate(JOB["if"], connector_event("/" + agent + " inspect", author=BOT, pull=True))
+
+
+@pytest.mark.parametrize("text", ["@codex x", "@claude x", "/codexbot", "/claude-x", " /codex x", "run /claude"])
+def test_connector_rejects_other_forms(text):
+    assert not evaluate(JOB["if"], connector_event(text))
+
+
+@pytest.mark.parametrize("changes", [
+    {"commenter": 1}, {"author": 1}, {"actor_id": "1"}, {"triggering_actor": "other"},
+    {"run_attempt": "2"}, {"repository_owner_id": "1"}, {"author": BOT},
+])
+def test_connector_keeps_owner_checks(changes):
+    assert not evaluate(JOB["if"], connector_event("/codex test", **changes))
+
+
+def test_connector_only_new_comments_and_exact_app():
+    github = connector_event("/claude test")
+    data = github["event"]
+    data["action"] = "edited"
+    assert not evaluate(JOB["if"], github)
+    data["action"] = "created"
+    app = data["comment"]["performed_via_github_app"]
+    data["issue"]["performed_via_github_app"] = app.copy()
+    data["issue"]["title"] = "/claude test"
+    assert not evaluate(JOB["if"], github | {"event_name": "issues"})
+    app["id"] = 1
+    assert not evaluate(JOB["if"], github)
+    app.update(id=1144995, slug="other")
+    assert not evaluate(JOB["if"], github)

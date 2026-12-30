@@ -31,3 +31,18 @@ start a run, and the server checks every event again. Changes by an agent
 always arrive as a draft pull request. The owner decides about CI and merges.
 
 A repository that offers only one agent here adds `with: {agents: codex}`.
+
+## Owner comments through ChatGPT
+
+Repositories using this workflow can also accept a new issue or PR comment
+from the owner through the GitHub App `chatgpt-codex-connector` (ID `1144995`).
+Start the comment with `/codex` or `/claude`, followed by a space and the task.
+The caller's agent selection still applies. The exception excludes mentions,
+edited comments, issue creation, other apps and other accounts. Direct owner
+commands keep their existing behavior.
+
+The trust boundary is the GitHub owner account and app, across sessions.
+The server must independently check the app identity and command against the
+GitHub comment before accepting it. Existing repository, actor, author,
+freshness, replay and PR checks still apply. Only registered repositories
+using the shared workflow are eligible. No merge or release is authorized.
