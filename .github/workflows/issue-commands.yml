@@ -23,9 +23,14 @@ jobs:
       ((contains(inputs.agents, 'codex') && (startsWith(github.event.issue.title, '/codex') || startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.body, '/codex') || startsWith(github.event.issue.body, '@codex'))) ||
       (contains(inputs.agents, 'claude') && (startsWith(github.event.issue.title, '/claude') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '/claude') || startsWith(github.event.issue.body, '@claude'))))) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.id == 5577540 &&
-      !github.event.comment.performed_via_github_app &&
+      ((!github.event.comment.performed_via_github_app &&
       ((contains(inputs.agents, 'codex') && (startsWith(github.event.comment.body, '/codex') || startsWith(github.event.comment.body, '@codex'))) ||
-      (contains(inputs.agents, 'claude') && (startsWith(github.event.comment.body, '/claude') || startsWith(github.event.comment.body, '@claude'))))))))
+      (contains(inputs.agents, 'claude') && (startsWith(github.event.comment.body, '/claude') || startsWith(github.event.comment.body, '@claude'))))) ||
+      (github.event.action == 'created' &&
+      github.event.comment.performed_via_github_app.id == 1144995 &&
+      github.event.comment.performed_via_github_app.slug == 'chatgpt-codex-connector' &&
+      ((contains(inputs.agents, 'codex') && (github.event.comment.body == '/codex' || startsWith(github.event.comment.body, '/codex '))) ||
+      (contains(inputs.agents, 'claude') && (github.event.comment.body == '/claude' || startsWith(github.event.comment.body, '/claude '))))))))))
     # This job only runs the script below, never code from the repository or agent.
     permissions:
       contents: write
