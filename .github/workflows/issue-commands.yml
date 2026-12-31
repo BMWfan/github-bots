@@ -56,6 +56,7 @@ jobs:
           import os
           import re
           import socket
+          import time
 
           keys = ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "ISSUE_NUMBER", "REQUEST_ID")
           request = [int(os.environ[k]) for k in keys]
@@ -149,38 +150,63 @@ jobs:
               finally:
                   conn.close()
 
-          with socket.socket(socket.AF_UNIX) as client:
-              client.settimeout(3900)
-              client.connect("/opt/gh-issue-actions/request.sock")
-              client.sendall(b"status-v3 " + json.dumps(request).encode() + b"\n")
-              stream = client.makefile("rb")
-              previous = None
-              for _ in range(5):
-                  response = stream.readline(2000000).decode().strip()
-                  if response in {"preflight-ok", "review-ready", "ignored", "blocked"}:
-                      break
-                  event = json.loads(response)
-                  if event["phase"] == "publish":
-                      try:
-                          reply = file_change(event)
-                      except (OSError, KeyError, ValueError, RuntimeError, http.client.HTTPException) as error:
-                          print(f"Change not filed: {error}")
-                          reply = "failed\n"
-                      client.sendall(reply.encode())
-                      continue
-                  if event["phase"] not in ("start", "finish"):
-                      raise ValueError("Unexpected status phase")
-                  first_start = event["phase"] == "start" and previous is None
-                  try:
-                      previous = publish(event["body"], previous)
-                  except RuntimeError:
-                      if not previous:
-                          raise
-                      previous = publish(event["body"], None)
-                  client.sendall(b"posted\n")
-                  if first_start:
-                      acknowledge()
-              if response not in {"preflight-ok", "review-ready", "ignored"}:
-                  raise SystemExit("Local command failed. Check the issue and private host status.")
-              print(response)
+          def show(message, previous):
+              try:
+                  return publish(message, previous)
+              except RuntimeError:
+                  if not previous:
+                      raise
+                  return publish(message, None)
+
+          def report_failure(previous):
+              # Replace the progress comment, so the issue never shows a dead run as active.
+              if issue <= 0:
+                  return
+              run = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{request[1]}"
+              try:
+                  show("The command ended without a result. "
+                       "Check for an existing draft pull request, then post the command again "
+                       f"as a new comment. Re-running the workflow does nothing. [Run log]({run})", previous)
+              except Exception as error:
+                  print(f"Failure not reported: {type(error).__name__}")
+
+          previous, finished = None, False
+          # Stop before the job limit, which would end the script without a report.
+          deadline = time.monotonic() + 68 * 60
+          try:
+              with socket.socket(socket.AF_UNIX) as client:
+                  client.settimeout(68 * 60)
+                  client.connect("/opt/gh-issue-actions/request.sock")
+                  client.sendall(b"status-v3 " + json.dumps(request).encode() + b"\n")
+                  stream = client.makefile("rb")
+                  for _ in range(5):
+                      client.settimeout(max(1, deadline - time.monotonic()))
+                      response = stream.readline(2000000).decode().strip()
+                      if response in {"preflight-ok", "review-ready", "ignored", "blocked"}:
+                          break
+                      event = json.loads(response)
+                      if event["phase"] == "publish":
+                          try:
+                              reply = file_change(event)
+                          except (OSError, KeyError, ValueError, RuntimeError, http.client.HTTPException) as error:
+                              print(f"Change not filed: {error}")
+                              reply = "failed\n"
+                          client.sendall(reply.encode())
+                          continue
+                      if event["phase"] not in ("start", "finish"):
+                          raise ValueError("Unexpected status phase")
+                      first_start = event["phase"] == "start" and previous is None
+                      previous = show(event["body"], previous)
+                      finished = event["phase"] == "finish"
+                      client.sendall(b"posted\n")
+                      if first_start:
+                          acknowledge()
+                  if response not in {"preflight-ok", "review-ready", "ignored"}:
+                      raise RuntimeError("Local command failed. Check the issue and private host status.")
+                  print(response)
+          except Exception:
+              # A posted answer stays, even when the connection breaks after it.
+              if not finished:
+                  report_failure(previous)
+              raise
           PY

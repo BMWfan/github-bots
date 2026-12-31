@@ -30,6 +30,10 @@ Changes on `main` apply to all repositories immediately. Only the owner can
 start a run, and the server checks every event again. Changes by an agent
 always arrive as a draft pull request. The owner decides about CI and merges.
 
+If a command fails or loses the server before it has a result, the workflow
+says so in the issue. Post the command again as a new comment; re-running the
+workflow does nothing. An offline runner cannot report itself.
+
 A repository that offers only one agent here adds `with: {agents: codex}`.
 
 ## Owner comments through ChatGPT
