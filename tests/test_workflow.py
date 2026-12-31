@@ -108,7 +108,7 @@ def change(**value):
 START, FINISH = line(phase="start", body="s"), line(phase="finish", body="f" * 13000)
 
 
-def talk(lines, fail=()):
+def talk(lines, fail=(), offline=False, number=5):
     """Run the script against a synthetic service and GitHub API."""
     calls, sent = [], []
 
@@ -142,24 +142,31 @@ def talk(lines, fail=()):
             pass
 
         def connect(self, address):
-            pass
+            if offline:
+                raise ConnectionRefusedError
 
         def sendall(self, data):
             sent.append(data)
 
         def makefile(self, mode):
-            return type("Stream", (), {"readline": lambda _, size: self.lines.pop(0)})()
+            return type("Stream", (), {"readline": self.readline})()
+
+        def readline(self, size):
+            item = self.lines.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
 
     code = 0
     with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
         patch.setattr(http.client, "HTTPSConnection", Connection)
         patch.setattr(socket, "socket", Service)
         patch.setattr(os, "environ", dict(
-            GITHUB_REPOSITORY_ID="1", GITHUB_RUN_ID="2", ISSUE_NUMBER="5", REQUEST_ID="9",
+            GITHUB_REPOSITORY_ID="1", GITHUB_RUN_ID="2", ISSUE_NUMBER=str(number), REQUEST_ID="9",
             GITHUB_REPOSITORY="o/r", GITHUB_EVENT_NAME="issue_comment", STATUS_TOKEN="synthetic"))
         try:
             exec(compile(SCRIPT, "issue-commands", "exec"), {})
-        except SystemExit:
+        except Exception:
             code = 1
     return calls, sent, code
 
@@ -201,6 +208,48 @@ def test_other_branches_are_never_written(branch):
     calls, sent, code = talk([START, change(branch=branch), FINISH, b"blocked\n"])
     assert sent[2] == b"failed\n" and code == 1
     assert not any("/git/" in call[1] for call in calls)
+
+
+def failures(calls):
+    return [call[:2] for call in calls if "/actions/runs/2" in call[2].get("body", "")]
+
+
+def test_offline_service_is_reported():
+    calls, _, code = talk([], offline=True)
+    assert failures(calls) == [("POST", "/issues/5/comments")] and code == 1
+
+
+@pytest.mark.parametrize("end", [b"", b"blocked\n", TimeoutError(), b"not json\n"])
+def test_failure_replaces_the_progress_comment(end):
+    calls, _, code = talk([START, end])
+    assert failures(calls) == [("PATCH", "/issues/comments/5")] and calls[-1][0] == "PATCH"
+    assert code == 1
+
+
+@pytest.mark.parametrize("end", [b"", b"blocked\n", TimeoutError()])
+def test_failure_keeps_a_posted_answer(end):
+    calls, _, code = talk([START, FINISH, end])
+    assert not failures(calls) and code == 1
+
+
+def test_failure_falls_back_to_a_new_comment():
+    calls, _, code = talk([START, b""], ["/issues/comments/5"])
+    assert failures(calls) == [("PATCH", "/issues/comments/5"), ("POST", "/issues/5/comments")] and code == 1
+
+
+def test_unreportable_failure_still_fails():
+    assert talk([], ["/issues/5/comments"], offline=True)[2] == 1
+
+
+def test_preflight_failure_posts_nothing():
+    calls, _, code = talk([], offline=True, number=0)
+    assert not calls and code == 1
+
+
+@pytest.mark.parametrize("end", [b"ignored\n", b"review-ready\n"])
+def test_success_reports_no_failure(end):
+    calls, _, code = talk([end])
+    assert not calls and code == 0
 
 
 def connector_event(text, **changes):
